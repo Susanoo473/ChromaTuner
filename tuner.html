@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Хроматический тюнер</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#111418;color:#eef1f4;font:16px system-ui,sans-serif;text-align:center}
+main{max-width:420px;margin:0 auto;padding:20px}
+#note{font-size:112px;font-weight:700;line-height:1.1;margin-top:12px}
+#note sub{font-size:32px}
+#info{min-height:48px;color:#9aa4af}
+svg{width:100%}
+#needle{transition:transform .08s linear;transform-origin:150px 150px}
+.ok #note,.ok #needle{color:#4ade80;stroke:#4ade80}
+button,input{font:inherit;color:inherit;background:#222831;border:1px solid #39414d;border-radius:10px;padding:12px 16px}
+input{width:5.5em;text-align:center;font-size:20px}
+.row{display:flex;gap:8px;justify-content:center;align-items:center;margin:14px 0}
+#start{width:100%;background:#2563eb;border:0}
+</style>
+</head>
+<body>
+<main>
+  <div id="note">–</div>
+  <svg viewBox="0 0 300 170" aria-hidden="true">
+    <path d="M30 150 A120 120 0 0 1 270 150" fill="none" stroke="#39414d" stroke-width="4"/>
+    <g id="ticks" stroke="#9aa4af" stroke-width="2"></g>
+    <line id="needle" x1="150" y1="150" x2="150" y2="42" stroke="#eef1f4" stroke-width="4" stroke-linecap="round"/>
+    <text x="22" y="168" fill="#9aa4af" font-size="12">−50</text>
+    <text x="262" y="168" fill="#9aa4af" font-size="12">+50</text>
+  </svg>
+  <div id="info">Нажмите «Включить микрофон»</div>
+  <div class="row">
+    <span>A4 =</span>
+    <button id="minus" aria-label="Уменьшить">−</button>
+    <input id="a4" type="number" min="400" max="480" step="0.1" value="440">
+    <button id="plus" aria-label="Увеличить">+</button>
+    <span>Гц</span>
+  </div>
+  <div class="row">
+    <button id="tone">Эталон ля4</button>
+    <button id="reset">440 Гц</button>
+  </div>
+  <button id="start">Включить микрофон</button>
+</main>
+<script>
+const NAMES=['C','C♯','D','D♯','E','F','F♯','G','G♯','A','A♯','B'];
+const $=id=>document.getElementById(id);
+let a4=440, ctx, analyser, buf, stream, timer, osc, history=[], silent=0;
+
+for(let c=-50;c<=50;c+=10){
+  const l=document.createElementNS('http://www.w3.org/2000/svg','line');
+  l.setAttribute('x1',150);l.setAttribute('x2',150);
+  l.setAttribute('y1',c===0?18:26);l.setAttribute('y2',36);
+  l.setAttribute('transform',`rotate(${c*1.8} 150 150)`);
+  $('ticks').appendChild(l);
+}
+
+function setA4(v){
+  v=Number(v);
+  if(!Number.isFinite(v)) v=440;
+  a4=Math.round(Math.min(480,Math.max(400,v))*10)/10;
+  $('a4').value=a4;
+  if(osc) osc.frequency.value=a4;
+  try{localStorage.setItem('a4',a4)}catch(e){}
+}
+try{setA4(localStorage.getItem('a4')||440)}catch(e){}
+$('a4').onchange=e=>setA4(e.target.value);
+$('minus').onclick=()=>setA4(a4-1);
+$('plus').onclick=()=>setA4(a4+1);
+$('reset').onclick=()=>setA4(440);
+
+// Алгоритм YIN: возвращает частоту в Гц или null
+function detect(x,sr){
+  let rms=0;
+  for(const s of x) rms+=s*s;
+  if(Math.sqrt(rms/x.length)<0.005) return null;
+  const max=Math.ceil(sr/26), min=Math.floor(sr/4500), w=x.length-max;
+  const d=new Float32Array(max);
+  let sum=0;
+  d[0]=1;
+  for(let t=1;t<max;t++){
+    let v=0;
+    for(let i=0;i<w;i++){const e=x[i]-x[i+t];v+=e*e}
+    sum+=v;
+    d[t]=sum?v*t/sum:1;
+  }
+  for(let t=Math.max(2,min);t<max-1;t++){
+    if(d[t]<0.15){
+      while(t+1<max-1&&d[t+1]<d[t]) t++;
+      const a=d[t-1],b=d[t],c=d[t+1],den=a-2*b+c;
+      return sr/(t+(den?(a-c)/(2*den):0));
+    }
+  }
+  return null;
+}
+
+function analyse(f,ref){
+  const m=69+12*Math.log2(f/ref), n=Math.round(m);
+  return {name:NAMES[((n%12)+12)%12], octave:Math.floor(n/12)-1,
+          cents:(m-n)*100, target:ref*2**((n-69)/12)};
+}
+
+function tick(){
+  analyser.getFloatTimeDomainData(buf);
+  const f=detect(buf,ctx.sampleRate);
+  if(!f){
+    if(++silent>15){history=[];$('note').textContent='–';$('info').textContent='Сыграйте ноту';
+      $('needle').style.transform='rotate(0deg)';document.body.classList.remove('ok')}
+    return;
+  }
+  silent=0;
+  if(history.length && Math.abs(1200*Math.log2(f/history[history.length-1]))>60) history=[];
+  history.push(f); if(history.length>5) history.shift();
+  const med=[...history].sort((p,q)=>p-q)[history.length>>1];
+  const r=analyse(med,a4);
+  $('note').innerHTML=`${r.name}<sub>${r.octave}</sub>`;
+  const c=Math.round(r.cents);
+  $('info').innerHTML=`${c>0?'+':''}${c} центов<br>${med.toFixed(1)} Гц (цель ${r.target.toFixed(1)})`;
+  $('needle').style.transform=`rotate(${r.cents*1.8}deg)`;
+  document.body.classList.toggle('ok',Math.abs(r.cents)<=3);
+}
+
+function audio(){
+  ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();
+  ctx.resume();
+  return ctx;
+}
+
+function stop(){
+  clearInterval(timer);
+  stream.getTracks().forEach(t=>t.stop());
+  stream=null;
+  $('start').textContent='Включить микрофон';
+}
+
+$('start').onclick=async()=>{
+  if(stream) return stop();
+  $('start').disabled=true;
+  try{
+    audio();
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    analyser=ctx.createAnalyser();
+    analyser.fftSize=ctx.sampleRate>50000?8192:4096;
+    buf=new Float32Array(analyser.fftSize);
+    ctx.createMediaStreamSource(stream).connect(analyser);
+    timer=setInterval(tick,50);
+    $('start').textContent='Выключить микрофон';
+    $('info').textContent='Сыграйте ноту';
+  }catch(e){
+    $('info').textContent='Нет доступа к микрофону. Откройте страницу в браузере по https или localhost и разрешите доступ.';
+  }
+  $('start').disabled=false;
+};
+
+$('tone').onclick=()=>{
+  if(osc){osc.stop();osc=null;$('tone').textContent='Эталон ля4';return}
+  audio();
+  const g=ctx.createGain(); g.gain.value=0.2; g.connect(ctx.destination);
+  osc=ctx.createOscillator(); osc.frequency.value=a4; osc.connect(g); osc.start();
+  $('tone').textContent='Остановить эталон';
+};
+</script>
+</body>
+</html>
